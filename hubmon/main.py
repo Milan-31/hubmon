@@ -22,7 +22,7 @@ import time
 import numpy as np
 import psutil
 
-from . import audio, config, lyrics, sensorproc, transport, usbsend, webui
+from . import audio, config, keys, lyrics, sensorproc, transport, usbsend, webui
 from .render import Dashboard, H, W, core_label
 
 VENDOR_NAMES = ("佳点V1PRO控制工具", "usb_send_gif")
@@ -77,9 +77,19 @@ class Demo:
                  "无意发现当天", "穿返学夏季衬衣"]
         slot = int(t / 3.0)
         j = slot % len(lines)
+        # a plausible game hold, so the key monitor previews without a keyboard:
+        # W is always down and the other keys are tapped on a short beat; the two
+        # mouse buttons alternate so their click cards animate in the preview too
+        holds = (("W", "LSHIFT"), ("W",), ("W", "A"), ("W", "SPACE"),
+                 ("W", "LCTRL"), ("W", "D"), ("W", "S", "LSHIFT"),
+                 ("W", "A", "SPACE"))
+        beat = int(t / 0.45) % 4
+        mouse = ("L",) if beat == 0 else (("R",) if beat == 2 else ())
         return dict(
             spectrum_bands=spec,
             spectrum_peaks=[min(1.0, v + 0.12) for v in spec],
+            keys_down=holds[int(t / 0.9) % len(holds)],
+            mouse_down=mouse,
             cpu_util=cpu, gpu_util=gpu, mem_percent=48 + 3 * math.sin(t * 0.3),
             cpu_freq_mhz=2500 + 17 * cpu, gpu_freq_mhz=1500 + 20 * gpu,
             total_power_w=70 + 0.6 * cpu + 0.9 * gpu, cpu_power_w=12 + 0.55 * cpu,
@@ -402,6 +412,13 @@ def run_stream(cfg, demo=False, log_every=5.0):
 
     spec = audio.Spectrum(cfg.spectrum_device, cfg.spectrum_tilt, cfg.spectrum_smoothing)
     watcher = lyrics.MediaWatcher()
+    # the key monitor is a global low-level hook in this process; demo frames
+    # carry a synthetic hold instead, so previews need no keyboard events
+    kbd = None if demo else keys.KeyWatcher()
+    if kbd is not None and not kbd.start():
+        print(f"[hubmon] keyboard monitor unavailable: {kbd.error}")
+    elif kbd is not None and kbd.mouse_error:
+        print(f"[hubmon] mouse monitor unavailable: {kbd.mouse_error}")
     track = {"song": "", "lines": []}      # fetch once per track, not per frame
     provider_lyrics = lyrics.Lyrics()
     lstate = lyrics.LyricState()
@@ -412,6 +429,8 @@ def run_stream(cfg, demo=False, log_every=5.0):
     if sender.error is not None:
         if not demo:
             sensor.stop()
+        if kbd is not None:
+            kbd.stop()
         print(f"[hubmon] cannot open device: {sender.error}")
         print("[hubmon] make sure the hub is plugged in and the vendor tool is closed")
         return 2
@@ -518,6 +537,9 @@ def run_stream(cfg, demo=False, log_every=5.0):
                 state["spec_state"] = spec.state
                 try:
                     stats = sensor.snapshot()
+                    if kbd is not None:
+                        stats["keys_down"] = kbd.pressed()
+                        stats["mouse_down"] = kbd.mouse_pressed()
                     if want_spec and not demo:
                         # one envelope step per drawn frame, with the real
                         # elapsed time: stepping it on a separate clock left
@@ -648,6 +670,8 @@ def run_stream(cfg, demo=False, log_every=5.0):
             sender.close()
         if not demo:
             sensor.stop()
+        if kbd is not None:
+            kbd.stop()
         spec.stop()
         watcher.stop()
         webui.stop(panel)

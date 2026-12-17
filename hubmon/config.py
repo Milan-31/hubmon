@@ -70,7 +70,7 @@ class Config:
     show_fps: bool = True
 
     # ---- audio spectrum ----------------------------------------------------
-    mode: str = "dash"           # "dash" the metric cards | "spectrum"
+    mode: str = "dash"           # "dash" the metric cards | "spectrum" | "keys"
     spectrum_style: str = "led"  # see render.STYLES
     spectrum_device: str = ""    # "" = the default playback device's loopback
     spectrum_tilt: float = 3.0   # dB/octave of band tilt about 1 kHz

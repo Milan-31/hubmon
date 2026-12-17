@@ -217,7 +217,8 @@ SCHEMA = [
         "sections": [
             {"caption": "显示模式", "rows": [
                 {"key": "mode", "label": "显示模式", "type": "enum",
-                 "options": [["dash", "指标仪表盘"], ["spectrum", "音频频谱"]]},
+                 "options": [["dash", "指标仪表盘"], ["spectrum", "音频频谱"],
+                             ["keys", "键鼠 HUD"]]},
             ]},
             {"caption": "音频频谱", "when": {"key": "mode", "eq": "spectrum"},
              "rows": [

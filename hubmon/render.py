@@ -35,6 +35,9 @@ from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter,
                  ImageFont, ImageOps)
 
 from .audio import BANDS, FMAX, FMIN
+# The key monitor speaks in virtual-key tokens; the renderer only needs the
+# human-readable side of that vocabulary.
+from .keys import label as key_label
 # The per-glyph reveal timing lives with the overlay's state machine; lyrics has
 # no dependency on the renderer, so this import introduces no cycle.
 from .lyrics import LYRIC_CHAR, LYRIC_GEOM_SLOW, word_u
@@ -808,6 +811,67 @@ STYLES = {
     "fine": ("_chrome_grid", "_spec_fine"),
 }
 
+# ------------------------------------------------------------ keyboard hud --
+# keys mode is the panel's input HUD: a banner across the top reports the key
+# held right now, the two mouse buttons live in cards under it, the keyboard is
+# tucked into the bottom-left corner and the right rail streams the latest
+# presses. Rows are (legend, token, width in units); the token is what
+# hubmon.keys reports, and both sides share that vocabulary.
+KB_X0, KB_X1 = 7, 199
+KB_TOP, KB_ROW_H, KB_GAP = 110, 10, 1
+KB_UNITS = 15
+KB_TRAY = Geo(3, 105, 201, 62)
+HUD_BANNER = Geo(4, 23, 312, 30)
+HUD_L = Geo(4, 57, 94, 44)
+HUD_R = Geo(102, 57, 94, 44)
+HUD_STREAM = Geo(206, 57, 110, 110)
+KB_FLASH = 0.18          # seconds a tap's tint lingers after the key is released
+CAP_RIPPLE = 0.34        # seconds a press halo keeps expanding for
+MOUSE_RIPPLE = 0.55      # seconds a click's ring and sparks live for
+STREAM_ROWS = 5
+STREAM_LIFE = 3.0        # seconds a press stays in the rail, draining its bar
+STREAM_GAP = 15          # row pitch in the rail
+APM_WINDOW = 60.0        # the rail's rate is presses within the last minute
+
+KEY_ROWS = (
+    (("Esc", "ESC", 1), ("1", "1", 1), ("2", "2", 1), ("3", "3", 1),
+     ("4", "4", 1), ("5", "5", 1), ("6", "6", 1), ("7", "7", 1),
+     ("8", "8", 1), ("9", "9", 1), ("0", "0", 1), ("-", "-", 1),
+     ("=", "=", 1), ("Bksp", "BKSP", 2)),
+    (("Tab", "TAB", 1.5), ("Q", "Q", 1), ("W", "W", 1), ("E", "E", 1),
+     ("R", "R", 1), ("T", "T", 1), ("Y", "Y", 1), ("U", "U", 1),
+     ("I", "I", 1), ("O", "O", 1), ("P", "P", 1), ("[", "[", 1),
+     ("]", "]", 1), ("\\", "\\", 1.5)),
+    (("Caps", "CAPS", 1.75), ("A", "A", 1), ("S", "S", 1), ("D", "D", 1),
+     ("F", "F", 1), ("G", "G", 1), ("H", "H", 1), ("J", "J", 1),
+     ("K", "K", 1), ("L", "L", 1), (";", ";", 1), ("'", "'", 1),
+     ("Enter", "ENTER", 2.25)),
+    (("Shift", "LSHIFT", 2.25), ("Z", "Z", 1), ("X", "X", 1), ("C", "C", 1),
+     ("V", "V", 1), ("B", "B", 1), ("N", "N", 1), ("M", "M", 1),
+     (",", ",", 1), (".", ".", 1), ("/", "/", 1), ("Shift", "RSHIFT", 2.75)),
+    (("Ctrl", "LCTRL", 1.25), ("Win", "LWIN", 1.25), ("Alt", "LALT", 1.25),
+     ("Space", "SPACE", 6.25), ("Alt", "RALT", 1.25), ("Win", "RWIN", 1.25),
+     ("Menu", "MENU", 1.25), ("Ctrl", "RCTRL", 1.25)),
+)
+
+
+def _key_caps():
+    """Bake the key rectangles once: (token, legend, (x0, y0, x1, y1))."""
+    unit = (KB_X1 - KB_X0 + KB_GAP) / float(KB_UNITS)
+    caps = []
+    for row, keys in enumerate(KEY_ROWS):
+        y0 = KB_TOP + row * (KB_ROW_H + KB_GAP)
+        x = float(KB_X0)
+        for legend, token, width in keys:
+            w = width * unit - KB_GAP
+            caps.append((token, legend, (int(round(x)), y0,
+                                         int(round(x + w)), y0 + KB_ROW_H - 1)))
+            x += width * unit
+    return tuple(caps)
+
+
+KEY_CAPS = _key_caps()
+
 
 def spec_ramp(accent):
     """A bar's vertical colour, indexed by distance above the baseline.
@@ -1066,6 +1130,21 @@ class Dashboard:
         self.spectrum_bands = list(SILENCE)
         self.spectrum_peaks = list(SILENCE)
         self.spec_state = ""       # capture health, shown as a hint in the bar
+        # the keys HUD: tokens held right now (in press order) plus the press /
+        # release stamps every animation is built on, so a cap can spring back
+        # after its token is long gone
+        self.keys_down = ()
+        self.mouse_down = ()
+        self._key_seen = set()
+        self._key_press = {}       # token -> time it went down
+        self._key_up = {}          # token -> time it came back up
+        self._key_radius = 3
+        self._mouse_press = {}     # 'L'/'R' -> time the button went down
+        self._mouse_up = {}
+        self._mouse_clicks = {"L": 0, "R": 0}
+        self._stream = []          # recent (token, time) for the rail, newest last
+        self._ban_key = ""         # the key the banner lingers on after release
+        self._press_log = []       # press stamps inside APM_WINDOW
         self._plain = False     # True while a user backdrop replaces the chrome
         self._num_style = None  # face the numerals were built for
         self._face = None       # cached lyric face, rebuilt when the name changes
@@ -1084,6 +1163,16 @@ class Dashboard:
         self._f_net = F(11, "semibold")
         self._f_spec = F(11, "semibold")
         self._f_tick = F(9, "semibold")      # the spectrum's decade ticks
+        # keys HUD: cap legends (one size for a glyph, a smaller one for the
+        # worded caps, and a last-resort face for the 1.25-unit keys that cannot
+        # hold a word), the banner's chips and captions, the rail and the two
+        # click counters
+        self._f_key = F(8, "bold")
+        self._f_key_sm = F(7, "semibold")
+        self._f_key_xs = F(6, "semibold")
+        self._f_cap = F(9, "bold")
+        self._f_stat = F(8, "semibold")
+        self._f_cnt = F(15, "bold")
         # the overlay line is a CJK face, and it retracks when the panel switches
         # the lyric font: per-glyph layers, so nothing is rasterised line-wide
         self._f_lyric = self._lyric_face()
@@ -1182,13 +1271,20 @@ class Dashboard:
         self.num_mem = cls(self._f_mid, TEXT, ACCENT_CYAN)
         self.num_pwr = cls(self._f_mid, TEXT, ACCENT_AMBER)
         self.num_fps = cls(self._f_mid, TEXT, ACCENT_GREEN)
+        # the mouse cards count in the same face as the readouts, so a click
+        # rolls into place instead of popping to a new number
+        self.num_click_l = cls(self._f_cnt, TEXT, ACCENT_CYAN)
+        self.num_click_r = cls(self._f_cnt, TEXT, ACCENT_VIOLET)
         self._nums = (self.num_cpu, self.num_gpu, self.num_fc, self.num_fg,
-                      self.num_mem, self.num_pwr, self.num_fps)
+                      self.num_mem, self.num_pwr, self.num_fps,
+                      self.num_click_l, self.num_click_r)
         for r in self._nums:
             r.cache = self._tc
         self._accent_rolls = {self.num_cpu: "accent_cpu", self.num_gpu: "accent_gpu",
                               self.num_fc: "accent_cpu", self.num_fg: "accent_gpu",
-                              self.num_mem: "accent_mem", self.num_pwr: "accent_pwr"}
+                              self.num_mem: "accent_mem", self.num_pwr: "accent_pwr",
+                              self.num_click_l: "accent_cpu",
+                              self.num_click_r: "accent_gpu"}
         self._num_style = self.cfg.style
         self._refresh_text()           # a fresh face starts blank; fill it now
 
@@ -1202,7 +1298,7 @@ class Dashboard:
         keys = [k for k, _, _ in BOTTOM
                 if getattr(self.cfg, "show_" + k, True)]
         self.cards = {}
-        if self.cfg.mode == "spectrum":
+        if self.cfg.mode in ("spectrum", "keys"):
             # no cards at all: the spectrum owns the plate, and an empty map is
             # what makes the pool, label and card passes fall away on their own
             self.big_h = 140
@@ -1272,6 +1368,46 @@ class Dashboard:
         # stands in. The face is re-picked every frame -- cached, so it is free.
         self.lyric_dur = float(stats.get("lyric_dur", LYRIC_CHAR))
         self._f_lyric = self._lyric_face()
+
+        # held keys, in the order they went down. The stamps are what every
+        # animation is built on: a fresh press starts a cap's dip, its halo and
+        # a rail entry; a release starts the spring back, while the token stays
+        # in the map a moment longer so the cap can finish its motion.
+        down = tuple(stats.get("keys_down") or ())
+        for token in down:
+            if token not in self._key_seen:
+                self._key_press[token] = self.time
+                self._key_up.pop(token, None)
+                self._ban_key = token
+                self._stream.append((token, self.time))
+                self._press_log.append(self.time)
+        for token in self._key_seen.difference(down):
+            self._key_up[token] = self.time
+        self._key_seen = set(down)
+        self.keys_down = down
+        if len(self._key_press) > 24:      # a long hold keeps its stamp
+            old = self.time - 0.8
+            self._key_press = {k: t for k, t in self._key_press.items()
+                               if k in self._key_seen or t > old}
+            self._key_up = {k: t for k, t in self._key_up.items() if t > old}
+        if len(self._stream) > 2 * STREAM_ROWS:
+            del self._stream[:-STREAM_ROWS]
+        self._press_log = [t for t in self._press_log
+                           if self.time - t < APM_WINDOW]
+
+        # mouse buttons: the same press/release bookkeeping, plus a click tally
+        # per card. A chord (both buttons) simply shows both cards lit.
+        md = tuple(stats.get("mouse_down") or ())
+        for btn in md:
+            if btn not in self.mouse_down:
+                self._mouse_press[btn] = self.time
+                self._mouse_clicks[btn] = self._mouse_clicks.get(btn, 0) + 1
+        for btn in self.mouse_down:
+            if btn not in md:
+                self._mouse_up[btn] = self.time
+        self.mouse_down = md
+        self.num_click_l.set(str(self._mouse_clicks.get("L", 0)))
+        self.num_click_r.set(str(self._mouse_clicks.get("R", 0)))
 
     # ---------------------------------------------------------------- static
     def _load_bg_image(self, path):
@@ -1396,6 +1532,8 @@ class Dashboard:
                 self._vinyl_static(img, back, c)
             else:
                 self._spectrum_chrome(img, back, c)
+        elif c.mode == "keys":
+            self._hud_static(img, back, c)
         elif c.style == "quartz":
             self._plate(img, back, TOP_BAR, PLATE_BEZEL)
             for g in self.cards.values():
@@ -1467,6 +1605,377 @@ class Dashboard:
             d.line((x, SPEC_RAIL_Y + 1, x, SPEC_RAIL_Y + 4),
                    fill=(255, 255, 255, 34))
             d.text((x + 2, SPEC_TICK_Y), label, font=self._f_tick, fill=TEXT_DIM)
+
+    # -------------------------------------------------------------- keys hud --
+    def _key_font(self, text, w=0):
+        """Legend face for a cap: the word face when it fits, else the small one.
+
+        A 1.25-unit cap is only 15 px wide, which holds "Ctrl" but not "Menu",
+        so the fit is measured instead of guessed from the string length.
+        """
+        if len(text) == 1:
+            return self._f_key
+        if not w or self._f_key_sm.getlength(text) <= w:
+            return self._f_key_sm
+        return self._f_key_xs
+
+    def _hud_static(self, img, back, c):
+        """Bake the HUD's furniture: four panels and every resting cap.
+
+        Banner, mouse cards, tray and rail are chrome -- nothing in them moves
+        on its own. The caps are drawn at rest here, and a frame repaints only
+        the caps whose state changed, which is what keeps a burst of typing
+        inside the same dirty-rect budget the spectrum works to.
+        """
+        quartz = c.style == "quartz" and not self._plain
+        self._key_radius = 2 if quartz else 3
+        panels = (HUD_BANNER, HUD_L, HUD_R, KB_TRAY, HUD_STREAM)
+        d = ImageDraw.Draw(img, "RGBA")
+        if quartz:
+            mask = Image.new("L", (W, H), 0)
+            ImageDraw.Draw(mask).rectangle(
+                (CASE_BEZEL, HUD_BANNER.y,
+                 W - 1 - CASE_BEZEL, H - 1 - CASE_BEZEL), fill=255)
+            img.paste(self._dial(back), (0, 0), mask)
+            self._panel_case(img)
+            self._plate(img, back, TOP_BAR, PLATE_BEZEL)
+            for g in panels:
+                self._case(img, back, g, 0)
+        elif self._plain:
+            # a user backdrop replaces the chrome everywhere else, but the HUD's
+            # captions are too small to carry on their own: they get a scrim
+            for g in panels:
+                d.rounded_rectangle(g.box, 14, fill=(7, 10, 16, 132),
+                                    outline=(255, 255, 255, 26), width=1)
+        else:
+            enh = ImageEnhance.Color(back.filter(ImageFilter.GaussianBlur(10))
+                                     ).enhance(1.30 * c.saturation)
+            blur = ImageEnhance.Brightness(enh).enhance(c.brightness)
+            for g in panels:
+                self._card(blur, img, g, 14)
+
+        fill = (25, 30, 39, 220) if quartz else (12, 17, 26, 205)
+        rim = (255, 255, 255, 30 if quartz else 20)
+        for token, text, (x0, y0, x1, y1) in KEY_CAPS:
+            d.rounded_rectangle((x0, y0, x1, y1), self._key_radius,
+                                fill=fill, outline=rim, width=1)
+            # one lit edge at the top is the whole relief a 10 px key carries;
+            # a gradient at this size only bands
+            d.line((x0 + 2, y0 + 1, x1 - 2, y0 + 1), fill=(255, 255, 255, 26))
+            f = self._key_font(text, x1 - x0 - 2)
+            self._tc.draw(img,
+                          ((x0 + x1) / 2.0 - f.getlength(text) / 2.0,
+                           ink_mid(f, text, y0, y1 + 1)),
+                          text, f, TEXT_DIM)
+
+        # banner: the caption block on the left, the divider, the hairline the
+        # live highlight travels along, and the track the hold bar fills
+        b = HUD_BANNER
+        self._tc.draw(img, (b.x + 9, ink_mid(self._f_stat, "NOW",
+                                             b.y + 4, b.y + 15)),
+                      "NOW", self._f_stat, TEXT_DIM)
+        self._tc.draw(img, (b.x + 9, ink_mid(self._f_stat, "KEY",
+                                             b.y + 15, b.y + 26)),
+                      "KEY", self._f_stat, TEXT_DIM)
+        d.line((b.x + 50, b.y + 5, b.x + 50, b.y + b.h - 5),
+               fill=(255, 255, 255, 26))
+        d.line((b.x + 6, b.y + b.h - 4, b.x + b.w - 6, b.y + b.h - 4),
+               fill=(255, 255, 255, 14))
+        d.rounded_rectangle((b.x + b.w - 58, b.y + 19, b.x + b.w - 10, b.y + 22),
+                            1, fill=(255, 255, 255, 18))
+
+        # mouse cards: the seat the button disc sits in, and its two captions
+        for g, cap in ((HUD_L, "LMB"), (HUD_R, "RMB")):
+            cx, cy = g.x + 24, g.y + 22
+            d.ellipse((cx - 14, cy - 14, cx + 14, cy + 14),
+                      fill=(255, 255, 255, 10), outline=(255, 255, 255, 26), width=1)
+            self._tc.draw(img, (g.x + 45, g.y + 5), cap, self._f_stat, TEXT_DIM)
+            self._tc.draw(img, (g.x + 45, g.y + 33), "CLICKS",
+                          self._f_stat, TEXT_DIM)
+
+        # rail: its caption, the rule under it, and the APM footer's track
+        s = HUD_STREAM
+        self._tc.draw(img, (s.x + 8, s.y + 5), "KEY STREAM",
+                      self._f_stat, TEXT_DIM)
+        d.line((s.x + 8, s.y + 17, s.x + s.w - 8, s.y + 17),
+               fill=(255, 255, 255, 20))
+        self._tc.draw(img, (s.x + 8, s.y + 97), "APM", self._f_stat, TEXT_DIM)
+        d.rounded_rectangle((s.x + 8, s.y + 106, s.x + s.w - 8, s.y + 108),
+                            1, fill=(255, 255, 255, 18))
+
+    def _hud_live(self, img, d):
+        """Everything in the keys HUD that moves, in one pass."""
+        self._banner_live(img, d)
+        self._mouse_live(img, d)
+        self._keys_live(img, d)
+        self._stream_live(img, d)
+
+    def _banner_live(self, img, d):
+        """The current key, big enough to read across a desk.
+
+        The newest key gets a filled chip, keys held with it get outlined ones,
+        and both slide in from the right when pressed. A press also flashes the
+        banner and starts the highlight travelling along its bottom edge, so
+        the banner answers every keystroke even when the cap itself is hidden
+        by a bigger key.
+        """
+        g = HUD_BANNER
+        accent = hex_rgb(self.cfg.accent_cpu, ACCENT_CYAN)
+        now = self.time
+        glow = mix(accent, (255, 255, 255), 0.35)
+
+        # travelling highlight: three short segments of one row
+        hx = g.x + 6 + (now * 70.0) % (g.w + 46) - 35
+        for off, a in ((-12, 16), (0, 72), (12, 16)):
+            lo = max(g.x + 6, int(hx + off))
+            hi = min(g.x + g.w - 6, int(hx + off) + 24)
+            if hi > lo:
+                d.line((lo, g.y + g.h - 4, hi, g.y + g.h - 4), fill=glow + (a,))
+
+        held = self.keys_down[-3:]
+        newest = held[-1] if held else ""
+        if newest:
+            t = now - self._key_press.get(newest, now)
+            if t < 0.32:                       # the press flash, under the text
+                a = int(42 * (1.0 - t / 0.32))
+                d.rounded_rectangle((g.x, g.y, g.x + g.w - 1, g.y + g.h - 1),
+                                    14, fill=glow + (a,))
+
+        if held:
+            cx = g.x + 58
+            for i, token in enumerate(held):
+                text = fit(key_label(token), self._f_cap, 44)
+                t = now - self._key_press.get(token, now)
+                grow = min(1.0, t * 11.0)
+                w = int(self._f_cap.getlength(text)) + 12
+                bx = int(cx + 10 * (1.0 - grow))
+                a = int(255 * grow)
+                if i == len(held) - 1:
+                    d.rounded_rectangle((bx, g.y + 6, bx + w, g.y + g.h - 10), 6,
+                                        fill=mix(accent, (255, 255, 255), 0.06)
+                                        + (a,))
+                    ink = (9, 12, 19)
+                else:
+                    d.rounded_rectangle((bx, g.y + 6, bx + w, g.y + g.h - 10), 6,
+                                        outline=glow + (a,), width=1)
+                    ink = TEXT
+                self._tc.draw(img, (bx + 6, ink_mid(self._f_cap, text, g.y + 6,
+                                                    g.y + g.h - 9)),
+                              text, self._f_cap, ink)
+                cx += w + 5
+                if cx > g.x + 244:
+                    break
+            # hold bar: fills once and stays, so a long hold reads as held
+            hold = now - self._key_press.get(newest, now)
+            x0, y0 = g.x + 254, g.y + 19
+            d.rounded_rectangle((x0, y0, x0 + max(3, int(48 * min(1.0, hold / 1.2))),
+                                 y0 + 3), 1, fill=glow + (235,))
+            count, count_col = f"{len(held)} HELD", TEXT_DIM
+            d.line((g.x + 50, g.y + 5, g.x + 50, g.y + g.h - 5),
+                   fill=accent + (110,))
+        else:
+            # a released key lingers a moment, its underline draining away, so
+            # the banner never blanks between two taps
+            up = self._key_up.get(self._ban_key) if self._ban_key else None
+            if up is not None and now - up < 0.8:
+                text = fit(key_label(self._ban_key), self._f_cap, 60)
+                self._tc.draw(img, (g.x + 58, ink_mid(self._f_cap, text, g.y + 6,
+                                                      g.y + g.h - 9)),
+                              text, self._f_cap, TEXT_FAINT)
+                frac = 1.0 - (now - up) / 0.8
+                d.rounded_rectangle((g.x + 58, g.y + g.h - 10,
+                                     g.x + 58 + max(2, int(46 * frac)),
+                                     g.y + g.h - 7), 1, fill=accent + (120,))
+            else:
+                self._tc.draw(img, (g.x + 58, ink_mid(self._f_cap, "PRESS ANY KEY",
+                                                      g.y + 4, g.y + g.h - 2)),
+                              "PRESS ANY KEY", self._f_cap, TEXT_FAINT)
+                # a caret blinks after the hint, so an idle banner still breathes
+                blink = 0.5 + 0.5 * math.sin(now * 5.0)
+                bx = g.x + 58 + int(self._f_cap.getlength("PRESS ANY KEY")) + 6
+                d.rectangle((bx, g.y + 10, bx + 2, g.y + 18),
+                            fill=accent + (int(40 + 150 * blink),))
+            count, count_col = "IDLE", TEXT_FAINT
+        self._tc.draw(img, (g.x + g.w - 10 - self._f_stat.getlength(count),
+                            ink_mid(self._f_stat, count, g.y + 4, g.y + 16)),
+                      count, self._f_stat, count_col)
+
+    def _mouse_live(self, img, d):
+        """The two mouse buttons: disc, click ring, sparks and the tally.
+
+        A press fills the disc and lets a ring and five sparks travel outwards;
+        a hold keeps the disc pulsing so a button that is still down is obvious
+        at a glance. Both cards are clamped inside their own panel, so nothing
+        spills onto the backdrop.
+        """
+        now = self.time
+        for btn, g, acc in (("L", HUD_L, "accent_cpu"),
+                            ("R", HUD_R, "accent_gpu")):
+            accent = hex_rgb(getattr(self.cfg, acc), ACCENT_CYAN)
+            cx, cy = g.x + 24, g.y + 22
+            down = btn in self.mouse_down
+            t0 = self._mouse_press.get(btn)
+            if t0 is not None:
+                t = now - t0
+                if t < MOUSE_RIPPLE:
+                    p = t / MOUSE_RIPPLE
+                    r = 13 + 7 * (1 - (1 - p) ** 2)
+                    d.ellipse((cx - r, cy - r, cx + r, cy + r),
+                              outline=mix(accent, (255, 255, 255), 0.2)
+                              + (int(160 * (1 - p) ** 1.5),), width=1)
+                    # sparks ride the ring outwards, then die with it
+                    a = int(170 * max(0.0, 1.0 - t / 0.45))
+                    if a > 0:
+                        rr = 13 + 18 * t
+                        for i in range(5):
+                            ang = 0.55 + i * 1.2566
+                            sx = cx + math.cos(ang) * rr
+                            sy = cy + math.sin(ang) * rr
+                            d.ellipse((sx - 1, sy - 1, sx + 1, sy + 1),
+                                      fill=mix(accent, (255, 255, 255), 0.4)
+                                      + (a,))
+            if down:
+                pulse = 0.5 + 0.5 * math.sin(now * 7.0)
+                d.ellipse((cx - 13, cy - 13, cx + 13, cy + 13),
+                          fill=mix(accent, (255, 255, 255), 0.10) + (240,))
+                r = 15 + 2 * pulse
+                d.ellipse((cx - r, cy - r, cx + r, cy + r),
+                          outline=accent + (int(60 + 120 * pulse),), width=1)
+                ink = (9, 12, 19)
+            else:
+                # a released button pulls one ring back into the disc: the
+                # click has a tail instead of stopping dead
+                up = self._mouse_up.get(btn)
+                if up is not None:
+                    t = now - up
+                    if t < 0.26:
+                        r = 13 + 6 * max(0.0, 1.0 - t / 0.26)
+                        d.ellipse((cx - r, cy - r, cx + r, cy + r),
+                                  outline=accent + (int(120 * (1 - t / 0.26)),),
+                                  width=1)
+                ink = mix(accent, (255, 255, 255), 0.25)
+            f = self._f_clock
+            self._tc.draw(img, (cx - f.getlength(btn) / 2.0,
+                                ink_mid(f, btn, cy - 13, cy + 13)), btn, f, ink)
+            roll = self.num_click_l if btn == "L" else self.num_click_r
+            roll.draw(img, g.x + g.w - 8 - roll.width(), g.y + 13)
+
+    def _keys_live(self, img, d):
+        """The caps that are down, their halos and the tray's scanner line.
+
+        Halos are painted first so the neighbouring caps cover whatever spills
+        over their edges; a press then reads as one cap lighting while the rest
+        of the field stays put.
+        """
+        accent = hex_rgb(self.cfg.accent_cpu, ACCENT_CYAN)
+        lit = mix(accent, (255, 255, 255), 0.10)
+        # a dark accent still has to read as "pressed": flip the legend to white
+        ink = (8, 11, 18) if sum(lit) >= 330 else TEXT
+        now = self.time
+
+        # one faint row travelling down the field: the panel is idle far more
+        # often than not, and this is the one pixel of motion that says so
+        tray = KB_TRAY
+        sy = tray.y + 5 + (now * 26.0) % (tray.h - 10)
+        d.line((tray.x + 4, sy, tray.x + tray.w - 4, sy), fill=accent + (16,))
+
+        for token, text, (x0, y0, x1, y1) in KEY_CAPS:
+            t0 = self._key_press.get(token)
+            if t0 is None:
+                continue
+            t = now - t0
+            if t < CAP_RIPPLE:
+                p = t / CAP_RIPPLE
+                e = 1 + int(round(3 * (1 - (1 - p) ** 2)))
+                d.rounded_rectangle((x0 - e, y0 - e, x1 + e, y1 + e),
+                                    self._key_radius + e,
+                                    outline=lit + (int(130 * (1 - p)),), width=1)
+            if token in self.keys_down:
+                pulse = 0.5 + 0.5 * math.sin(now * 6.0)
+                d.rounded_rectangle((x0 - 1, y0 - 1, x1 + 1, y1 + 1),
+                                    self._key_radius + 1,
+                                    outline=lit + (int(40 + 60 * pulse),), width=1)
+
+        for token, text, (x0, y0, x1, y1) in KEY_CAPS:
+            held = token in self.keys_down
+            t0 = self._key_press.get(token)
+            up = self._key_up.get(token)
+            since = None if t0 is None else now - t0
+            fade = 0.0 if up is None else 1.0 - (now - up) / KB_FLASH
+            if not held and fade <= 0.0:
+                continue
+            # press depth 0..1: the cap sinks quickly, then springs back out
+            # with one small overshoot once the key comes up
+            if held:
+                depth = min(1.0, 1.0 - math.exp(-(since or 0.0) * 26.0))
+            else:
+                r = now - up
+                depth = max(-0.4, math.exp(-r * 16.0) * math.cos(r * 34.0))
+            ins = 1 if depth > 0.45 else 0
+            alpha = 255 if held else int(170 * fade)
+            d.rounded_rectangle((x0 + ins, y0 + ins, x1 - ins, y1 - ins),
+                                self._key_radius,
+                                fill=mix(lit, (255, 255, 255),
+                                         max(0.0, depth) * 0.16) + (alpha,))
+            if held:
+                d.rounded_rectangle((x0, y0, x1, y1), self._key_radius,
+                                    outline=mix(lit, (255, 255, 255), 0.55)
+                                    + (255,), width=1)
+                # a light sweep crossing the cap: the key is still down
+                if x1 - x0 > 6 and since is not None:
+                    sx = int(x0 + 2 + ((since * 0.9) % 1.0) * (x1 - x0 - 4))
+                    d.line((sx, y0 + 2, sx, y1 - 2), fill=(255, 255, 255, 46))
+                f = self._key_font(text, x1 - x0 - 2)
+                self._tc.draw(img,
+                              ((x0 + x1) / 2.0 - f.getlength(text) / 2.0,
+                               ink_mid(f, text, y0, y1 + 1)),
+                              text, f, ink)
+
+    def _stream_live(self, img, d):
+        """The rail: the last few presses, newest on top, plus the APM rate.
+
+        Each entry slides in from the right and drains a bar over its lifetime,
+        so the rail reads as a short history rather than a decorative list.
+        """
+        g = HUD_STREAM
+        accent = hex_rgb(self.cfg.accent_cpu, ACCENT_CYAN)
+        now = self.time
+        rows = [(tok, t) for tok, t in self._stream if now - t < STREAM_LIFE]
+        rows = rows[-STREAM_ROWS:]
+        x0, x1 = g.x + 7, g.x + g.w - 7
+        for i, (token, t) in enumerate(reversed(rows)):
+            age = now - t
+            fade = max(0.0, 1.0 - age / STREAM_LIFE)
+            appear = min(1.0, age * 10.0)
+            y = g.y + 21 + i * STREAM_GAP
+            bx = int(x0 + 6 * (1.0 - appear))
+            if i == 0:
+                d.rounded_rectangle((bx, y + 1, x1, y + 13), 5,
+                                    fill=(255, 255, 255, int(18 * fade)),
+                                    outline=mix(accent, (255, 255, 255), 0.25)
+                                    + (int(200 * fade),), width=1)
+                ink = TEXT
+            else:
+                d.rounded_rectangle((bx, y + 1, x1, y + 13), 5,
+                                    outline=(255, 255, 255, int(26 * fade)),
+                                    width=1)
+                ink = TEXT_DIM if fade > 0.55 else TEXT_FAINT
+            f = self._f_key
+            text = fit(key_label(token), f, 62)
+            self._tc.draw(img, (bx + 6, ink_mid(f, text, y + 1, y + 13)),
+                          text, f, ink)
+            # the drain bar: a press fades out of the rail over STREAM_LIFE
+            d.rectangle((bx + 6, y + 11, bx + 6 + int((x1 - bx - 12) * fade),
+                         y + 12), fill=accent + (int(120 * fade),))
+
+        apm = str(len(self._press_log))
+        f = self._f_clock
+        self._tc.draw(img, (g.x + g.w - 8 - f.getlength(apm), g.y + 91), apm, f,
+                      mix(accent, (255, 255, 255), 0.2))
+        frac = min(1.0, len(self._press_log) / 240.0)
+        d.rounded_rectangle((g.x + 8, g.y + 106,
+                             g.x + 8 + max(2, int((g.w - 16) * frac)), g.y + 108),
+                            1, fill=mix(accent, (255, 255, 255), 0.2) + (220,))
 
     def _vinyl_static(self, img, back, c):
         """Bake the scene's resting parts: sleeve tint, card seat and shadow.
@@ -2415,6 +2924,9 @@ class Dashboard:
                 # the lyric rides on top of them, and only when it is on
                 if c.lyrics_enable and self.lyric_visible:
                     self._lyric(img, d)
+        elif c.mode == "keys":
+            # the banner, the mouse cards, the caps and the rail all move
+            self._hud_live(img, d)
 
         # The pools fill next; every readout is then drawn on top of them.
         # A pool repaint costs a couple of milliseconds, and all three would
